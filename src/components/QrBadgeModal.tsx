@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import QRCode from 'qrcode';
-import { Download, QrCode, X } from 'lucide-react';
+import * as QRCodeLib from 'qrcode';
+import { Check, Copy, Download, QrCode, X } from 'lucide-react';
 import { Member } from '../types';
 
 interface QrBadgeModalProps {
@@ -10,6 +10,9 @@ interface QrBadgeModalProps {
   onSimulateScan?: (badgeCode: string) => void;
 }
 
+const qrApi = ((QRCodeLib as unknown as { default?: typeof QRCodeLib }).default ??
+  QRCodeLib) as typeof QRCodeLib;
+
 export function QrBadgeModal({
   member,
   organizationName,
@@ -17,21 +20,31 @@ export function QrBadgeModal({
   onSimulateScan,
 }: QrBadgeModalProps) {
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [qrError, setQrError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const payload = member ? `CADENCE:${member.badgeCode}` : '';
 
   useEffect(() => {
     if (!member) return;
     let active = true;
-    QRCode.toDataURL(`CADENCE:${member.badgeCode}`, {
-      width: 240,
-      margin: 2,
-      color: { dark: '#0f172a', light: '#ffffff' },
-    })
+    setQrError(null);
+    setQrDataUrl('');
+
+    qrApi
+      .toDataURL(`CADENCE:${member.badgeCode}`, {
+        width: 260,
+        margin: 2,
+        errorCorrectionLevel: 'M',
+        color: { dark: '#0f172a', light: '#ffffff' },
+      })
       .then((url) => {
         if (active) setQrDataUrl(url);
       })
       .catch(() => {
-        if (active) setQrDataUrl('');
+        if (active) setQrError('Unable to render QR image.');
       });
+
     return () => {
       active = false;
     };
@@ -45,6 +58,16 @@ export function QrBadgeModal({
     link.href = qrDataUrl;
     link.download = `${member.badgeCode.toLowerCase()}-qr-pass.png`;
     link.click();
+  };
+
+  const handleCopyPayload = async () => {
+    try {
+      await navigator.clipboard.writeText(payload);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // ignore clipboard restrictions
+    }
   };
 
   return (
@@ -88,6 +111,10 @@ export function QrBadgeModal({
                 alt={`QR attendance pass for ${member.fullName}`}
                 className="w-44 h-44 object-contain"
               />
+            ) : qrError ? (
+              <div className="w-44 h-44 flex items-center justify-center bg-red-50 text-xs text-red-700 px-3">
+                {qrError}
+              </div>
             ) : (
               <div className="w-44 h-44 flex items-center justify-center bg-slate-50 text-xs text-slate-400">
                 Generating QR…
@@ -95,23 +122,37 @@ export function QrBadgeModal({
             )}
           </div>
 
-          <div className="w-full flex items-center justify-between px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs mb-5">
-            <span className="text-slate-500">Badge ID</span>
+          <div className="w-full flex items-center justify-between px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs mb-5">
+            <span className="text-slate-500">Badge</span>
             <span className="font-mono font-semibold text-slate-900 tabular-nums">
               {member.badgeCode}
             </span>
-            <span className="text-slate-400" aria-hidden="true">·</span>
+            <span className="text-slate-300" aria-hidden="true">·</span>
             <span className="text-slate-500">PIN</span>
             <span className="font-mono font-semibold text-slate-900 tabular-nums">
               {member.pin}
             </span>
+            <button
+              type="button"
+              onClick={handleCopyPayload}
+              className="ml-1 p-1 text-slate-500 hover:text-slate-900 rounded"
+              title="Copy QR payload"
+              aria-label="Copy QR payload"
+            >
+              {copied ? (
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+            </button>
           </div>
 
           <div className="flex items-center gap-2 w-full">
             <button
               type="button"
               onClick={handleDownload}
-              className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              disabled={!qrDataUrl}
+              className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Save QR PNG</span>

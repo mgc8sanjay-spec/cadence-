@@ -1,13 +1,17 @@
-import { FormEvent, useEffect, useRef, useState } from 'react';
+import { ChangeEvent, FormEvent, useEffect, useRef, useState } from 'react';
+import jsQR from 'jsqr';
+import * as QRCodeLib from 'qrcode';
 import {
   AlertCircle,
   Camera,
   CheckCircle2,
   Clock,
   Delete,
+  ImageUp,
   KeyRound,
   QrCode,
   ScanLine,
+  X,
 } from 'lucide-react';
 import {
   AttendanceRecord,
@@ -19,11 +23,16 @@ import {
 import { formatDisplayTime } from '../store/attendanceStore';
 import { StatusLabel, formatMethodLabel } from './StatusLabel';
 
+const qrApi = ((QRCodeLib as unknown as { default?: typeof QRCodeLib }).default ??
+  QRCodeLib) as typeof QRCodeLib;
+
 interface KioskViewProps {
   sessions: AttendanceSession[];
   members: Member[];
   records: AttendanceRecord[];
   selectedSessionId: string;
+  lastResult: CheckInResult | null;
+  onClearResult: () => void;
   onSelectSession: (id: string) => void;
   onCheckIn: (sessionId: string, identifier: string, method: CheckInMethod) => CheckInResult;
   onViewQrPass: (member: Member) => void;
@@ -31,15 +40,13 @@ interface KioskViewProps {
 
 type KioskMode = 'badge' | 'camera' | 'pin';
 
-interface BarcodeDetectorLike {
-  detect: (source: HTMLVideoElement) => Promise<Array<{ rawValue?: string }>>;
-}
-
 export function KioskView({
   sessions,
   members,
   records,
   selectedSessionId,
+  lastResult,
+  onClearResult,
   onSelectSession,
   onCheckIn,
   onViewQrPass,
@@ -47,13 +54,17 @@ export function KioskView({
   const [mode, setMode] = useState<KioskMode>('badge');
   const [badgeInput, setBadgeInput] = useState('');
   const [pinInput, setPinInput] = useState('');
-  const [lastResult, setLastResult] = useState<CheckInResult | null>(null);
   const [nowTime, setNowTime] = useState(() => new Date());
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraActive, setCameraActive] = useState(false);
+  const [lastScannedCode, setLastScannedCode] = useState<string | null>(null);
+  const [showSessionQr, setShowSessionQr] = useState(false);
+  const [sessionQrUrl, setSessionQrUrl] = useState('');
 
   const badgeRef = useRef<HTMLInputElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const scanCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
   const openSessions = sessions.filter((s) => s.status !== 'closed');
@@ -71,7 +82,21 @@ export function KioskView({
     }
   }, [mode, activeSession?.id]);
 
-  // Manage camera lifecycle when in camera mode
+  // Generate Session Check-In QR URL when toggled
+  useEffect(() => {
+    if (!showSessionQr || !activeSession) return;
+    const url = `${window.location.origin}${window.location.pathname}?kiosk=${encodeURIComponent(activeSession.id)}`;
+    qrApi
+      .toDataURL(url, {
+        width: 220,
+        margin: 2,
+        color: { dark: '#0f172a', light: '#ffffff' },
+      })
+      .then(setSessionQrUrl)
+      .catch(() => setSessionQrUrl(''));
+  }, [showSessionQr, activeSession?.id]);
+
+  // Cross-browser live camera QR scanner using jsQR on offscreen canvas
   useEffect(() => {
     if (mode !== 'camera') {
       if (streamRef.current) {
@@ -84,22 +109,28 @@ export function KioskView({
 
     let cancelled = false;
     let rafId = 0;
-    let lastScanAt = 0;
+    let lastDecodeAttempt = 0;
+    let lastHitValue = '';
+    let lastHitAt = 0;
 
     async function startCamera() {
       setCameraError(null);
       if (!navigator.mediaDevices?.getUserMedia) {
-        setCameraError('Camera access is not supported in this browser context. Use Badge ID or PIN mode.');
+        setCameraError(
+          'Live webcam access is unavailable in this context. You can upload a QR pass image below, enter a Badge ID, or use the PIN Keypad.'
+        );
         return;
       }
+
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'environment' },
+          video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
         });
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
+
         streamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
@@ -107,43 +138,58 @@ export function KioskView({
           setCameraActive(true);
         }
 
-        const BarcodeDetectorCtor = (
-          window as unknown as {
-            BarcodeDetector?: new (opts: { formats: string[] }) => BarcodeDetectorLike;
-          }
-        ).BarcodeDetector;
-
-        if (!BarcodeDetectorCtor) {
-          setCameraError(
-            'Camera preview is active, but native QR decoding (BarcodeDetector) is unavailable in this browser. Use Quick Badge Scan below or Badge ID mode.'
-          );
-          return;
+        if (!scanCanvasRef.current) {
+          scanCanvasRef.current = document.createElement('canvas');
         }
+        const canvas = scanCanvasRef.current;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
-        const detector = new BarcodeDetectorCtor({ formats: ['qr_code', 'code_128'] });
-
-        const tick = async () => {
+        const tick = () => {
           if (cancelled) return;
           const now = Date.now();
-          if (videoRef.current && videoRef.current.readyState >= 2 && now - lastScanAt > 1200) {
-            try {
-              const codes = await detector.detect(videoRef.current);
-              const hit = codes.find((c) => c.rawValue);
-              if (hit?.rawValue && activeSession) {
-                lastScanAt = now;
-                const res = onCheckIn(activeSession.id, hit.rawValue, 'qr_scan');
-                setLastResult(res);
+          const video = videoRef.current;
+          if (
+            video &&
+            ctx &&
+            video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+            video.videoWidth > 0 &&
+            video.videoHeight > 0 &&
+            now - lastDecodeAttempt >= 140
+          ) {
+            lastDecodeAttempt = now;
+            // Scale down large frames for fast, reliable jsQR decoding
+            const maxDim = 640;
+            const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+            const w = Math.max(1, Math.floor(video.videoWidth * scale));
+            const h = Math.max(1, Math.floor(video.videoHeight * scale));
+            if (canvas.width !== w || canvas.height !== h) {
+              canvas.width = w;
+              canvas.height = h;
+            }
+            ctx.drawImage(video, 0, 0, w, h);
+            const imgData = ctx.getImageData(0, 0, w, h);
+            const decoded = jsQR(imgData.data, w, h, {
+              inversionAttempts: 'attemptBoth',
+            });
+
+            if (decoded?.data && activeSession) {
+              const value = decoded.data.trim();
+              // Cooldown of 2.5s for the exact same QR code so it doesn't spam tones
+              if (value !== lastHitValue || now - lastHitAt > 2500) {
+                lastHitValue = value;
+                lastHitAt = now;
+                setLastScannedCode(value);
+                onCheckIn(activeSession.id, value, 'qr_scan');
               }
-            } catch {
-              // ignore transient frame decode error
             }
           }
           rafId = window.requestAnimationFrame(tick);
         };
+
         rafId = window.requestAnimationFrame(tick);
       } catch {
         setCameraError(
-          'Camera permission was denied or no webcam was found. Use Badge ID, PIN Keypad, or click a member pass below.'
+          'Camera permission was denied or no camera device was found. Upload a QR pass image below, or use Badge ID / PIN mode.'
         );
       }
     }
@@ -160,6 +206,41 @@ export function KioskView({
       setCameraActive(false);
     };
   }, [mode, activeSession?.id]);
+
+  // Decode an uploaded QR PNG/JPG file using jsQR
+  const handleQrImageUpload = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !activeSession) return;
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0);
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const decoded = jsQR(imageData.data, canvas.width, canvas.height, {
+          inversionAttempts: 'attemptBoth',
+        });
+        if (decoded?.data) {
+          setLastScannedCode(decoded.data);
+          onCheckIn(activeSession.id, decoded.data, 'qr_scan');
+        } else {
+          onCheckIn(activeSession.id, '', 'qr_scan');
+          setLastScannedCode('No QR code detected in uploaded image');
+        }
+      };
+      if (typeof reader.result === 'string') {
+        img.src = reader.result;
+      }
+    };
+    reader.readAsDataURL(file);
+  };
 
   if (!activeSession) {
     return (
@@ -186,8 +267,7 @@ export function KioskView({
   const handleBadgeSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!badgeInput.trim()) return;
-    const res = onCheckIn(activeSession.id, badgeInput, 'badge_id');
-    setLastResult(res);
+    onCheckIn(activeSession.id, badgeInput, 'badge_id');
     setBadgeInput('');
   };
 
@@ -198,14 +278,12 @@ export function KioskView({
 
   const handlePinSubmit = () => {
     if (!pinInput.trim()) return;
-    const res = onCheckIn(activeSession.id, pinInput, 'pin_kiosk');
-    setLastResult(res);
+    onCheckIn(activeSession.id, pinInput, 'pin_kiosk');
     setPinInput('');
   };
 
   const handleQuickScan = (member: Member) => {
-    const res = onCheckIn(activeSession.id, `CADENCE:${member.badgeCode}`, 'qr_scan');
-    setLastResult(res);
+    onCheckIn(activeSession.id, `CADENCE:${member.badgeCode}`, 'qr_scan');
   };
 
   const presentCount = sessionRecords.filter((r) => r.status === 'present').length;
@@ -230,7 +308,7 @@ export function KioskView({
                 value={activeSession.id}
                 onChange={(e) => {
                   onSelectSession(e.target.value);
-                  setLastResult(null);
+                  onClearResult();
                 }}
                 className="w-full px-3 py-2 text-sm font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
               >
@@ -253,62 +331,125 @@ export function KioskView({
             </div>
           </div>
 
-          {/* Rule strip */}
-          <div className="py-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 border-b border-slate-200">
-            <span>
-              Scheduled Start:{' '}
-              <strong className="font-mono text-slate-900 tabular-nums">
-                {formatDisplayTime(activeSession.startTime)}
-              </strong>
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>
-              Auto-Late Threshold:{' '}
-              <strong className="font-mono text-slate-900 tabular-nums">
-                +{activeSession.graceMinutes} min
-              </strong>
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>{activeSession.location}</span>
+          {/* Rule strip + Session QR button */}
+          <div className="py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 border-b border-slate-200">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span>
+                Start:{' '}
+                <strong className="font-mono text-slate-900 tabular-nums">
+                  {formatDisplayTime(activeSession.startTime)}
+                </strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Grace:{' '}
+                <strong className="font-mono text-slate-900 tabular-nums">
+                  +{activeSession.graceMinutes}m
+                </strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{activeSession.location}</span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowSessionQr((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 hover:text-blue-700 whitespace-nowrap"
+            >
+              <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{showSessionQr ? 'Hide Session QR' : 'Show Session QR'}</span>
+            </button>
           </div>
 
-          {/* Mode Tabs */}
-          <div className="mt-4 flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
+          {showSessionQr && (
+            <div className="mt-4 p-4 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row items-center gap-4">
+              {sessionQrUrl ? (
+                <img
+                  src={sessionQrUrl}
+                  alt={`QR code to open kiosk for ${activeSession.title}`}
+                  className="w-28 h-28 bg-white p-1.5 rounded-lg border border-slate-200 shrink-0"
+                />
+              ) : (
+                <div className="w-28 h-28 bg-white border border-slate-200 rounded-lg flex items-center justify-center text-xs text-slate-400">
+                  Loading…
+                </div>
+              )}
+              <div className="min-w-0 flex-1 text-center sm:text-left">
+                <div className="text-sm font-semibold text-slate-900">
+                  Session Check-In Link QR
+                </div>
+                <p className="text-xs text-slate-600 mt-1">
+                  Display at the classroom or entrance so members can open this session kiosk on their device and enter their Badge ID or PIN.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSessionQr(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 self-start"
+                aria-label="Hide session QR"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Hidden file input for QR image scanning */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            onChange={handleQrImageUpload}
+            className="hidden"
+          />
+
+          {/* Mode Tabs & Upload QR Image action */}
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setMode('badge')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  mode === 'badge'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ScanLine className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Badge / QR Input</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('camera')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  mode === 'camera'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Camera Scanner</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('pin')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  mode === 'pin'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>PIN Keypad</span>
+              </button>
+            </div>
+
             <button
               type="button"
-              onClick={() => setMode('badge')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                mode === 'badge'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
             >
-              <ScanLine className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Badge / QR Input</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode('camera')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                mode === 'camera'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Camera className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Camera Scanner</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode('pin')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                mode === 'pin'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>PIN Keypad</span>
+              <ImageUp className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Scan QR Image</span>
             </button>
           </div>
 
@@ -329,7 +470,7 @@ export function KioskView({
                     type="text"
                     value={badgeInput}
                     onChange={(e) => setBadgeInput(e.target.value)}
-                    placeholder="e.g. STU-1043 or EMP-2013"
+                    placeholder="e.g. STU-1043 or CADENCE:STU-1043"
                     className="flex-1 px-3.5 py-2.5 text-sm font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                     autoComplete="off"
                   />
@@ -341,7 +482,7 @@ export function KioskView({
                   </button>
                 </div>
                 <p className="text-xs text-slate-500">
-                  USB and Bluetooth QR scanners type directly into this field and submit on Enter.
+                  Works with USB/Bluetooth QR scanners, pasted QR payloads, or saved QR PNG files via Scan QR Image.
                 </p>
               </form>
             )}
@@ -357,18 +498,33 @@ export function KioskView({
                   />
                   {!cameraActive && !cameraError && (
                     <div className="absolute inset-0 flex items-center justify-center text-xs text-slate-300">
-                      Initializing camera stream…
+                      Initializing camera QR scanner…
                     </div>
                   )}
                   {cameraActive && (
                     <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                      <div className="w-40 h-40 border-2 border-white/80 rounded-xl" />
+                      <div className="w-44 h-44 border-2 border-white/80 rounded-xl" />
                     </div>
                   )}
                 </div>
+                {cameraActive && (
+                  <div className="flex items-center justify-between text-xs text-slate-500">
+                    <span>Point a member QR pass inside the frame to check in automatically.</span>
+                    {lastScannedCode && (
+                      <span className="font-mono text-slate-700">Last: {lastScannedCode}</span>
+                    )}
+                  </div>
+                )}
                 {cameraError && (
-                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800">
-                    {cameraError}
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800 flex items-center justify-between gap-3">
+                    <span>{cameraError}</span>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="px-3 py-1.5 bg-white border border-amber-300 rounded-md font-medium text-amber-900 hover:bg-amber-100 whitespace-nowrap shrink-0"
+                    >
+                      Upload QR PNG
+                    </button>
                   </div>
                 )}
               </div>
@@ -471,7 +627,7 @@ export function KioskView({
                 Awaiting Check-In ({uncheckedMembers.length})
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Click a pass to simulate an instant QR badge scan or inspect their QR code
+                View or download a member’s QR pass, or click Scan Pass to check them in immediately
               </p>
             </div>
           </div>
@@ -562,11 +718,20 @@ export function KioskView({
                       )}
                     </div>
                   </div>
-                  <div className="shrink-0">
+                  <div className="shrink-0 flex items-center gap-2">
                     <StatusLabel
                       status={rec ? rec.status : 'unmarked'}
                       deltaMinutes={rec?.minutesDelta}
                     />
+                    <button
+                      type="button"
+                      onClick={() => onViewQrPass(member)}
+                      className="p-1 text-slate-400 hover:text-slate-700 rounded"
+                      title="Open QR Pass"
+                      aria-label={`Open QR pass for ${member.fullName}`}
+                    >
+                      <QrCode className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
               );

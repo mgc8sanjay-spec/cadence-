@@ -43,11 +43,20 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard
 
 export default function App() {
   const [state, setState] = useState<AttendanceState>(() => loadAttendanceState());
-  const [activeTab, setActiveTab] = useState<NavTab>('overview');
+  const [activeTab, setActiveTab] = useState<NavTab>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('kiosk') ? 'kiosk' : 'overview';
+  });
   const [selectedSessionId, setSelectedSessionId] = useState<string>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const paramSession = params.get('kiosk');
+    if (paramSession && state.sessions.some((s) => s.id === paramSession)) {
+      return paramSession;
+    }
     const active = state.sessions.find((s) => s.status === 'active');
     return active?.id ?? state.sessions[0]?.id ?? '';
   });
+  const [lastCheckInResult, setLastCheckInResult] = useState<CheckInResult | null>(null);
   const [qrModalMember, setQrModalMember] = useState<Member | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -69,6 +78,7 @@ export default function App() {
     if (nextState !== state) {
       setState(nextState);
     }
+    setLastCheckInResult(result);
     if (state.settings.soundFeedback) {
       if (!result.ok) {
         playCheckInTone('error');
@@ -404,6 +414,8 @@ export default function App() {
               members={state.members}
               records={state.records}
               selectedSessionId={selectedSessionId}
+              lastResult={lastCheckInResult}
+              onClearResult={() => setLastCheckInResult(null)}
               onSelectSession={setSelectedSessionId}
               onCheckIn={handleCheckIn}
               onViewQrPass={setQrModalMember}
